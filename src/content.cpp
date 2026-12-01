@@ -87,7 +87,7 @@ fs::path checked_destination(const fs::path& root, const std::string& rel) {
   return dest;
 }
 
-Manifest walk(gcm::Image& image, const fs::path* out_dir, const Progress& progress) {
+Manifest walk(gcm::Image& image, const fs::path* out_dir, const Progress& progress, const FileFilter& write_file = {}) {
   Walker w{image, progress};
   w.total = 0x420 + image.bi2_bin().size + image.apploader().size + image.main_dol().size;
   for (const auto& f : image.files()) w.total += f.size;
@@ -122,9 +122,10 @@ Manifest walk(gcm::Image& image, const fs::path* out_dir, const Progress& progre
     if (out_dir) {
       const std::string& h = host[index++];
       const fs::path dest = checked_destination(*out_dir, h);
-      add("file", f.size, w.hash_region(f.offset, f.size, &dest), f.path);
+      const bool keep = !write_file || write_file(f.path, f.size);
+      add("file", f.size, w.hash_region(f.offset, f.size, keep ? &dest : nullptr), f.path);
       m.lines.back().host_path = h;
-      path_map += f.path + '\t' + h + '\n';
+      if (keep) path_map += f.path + '\t' + h + '\n';
     } else {
       add("file", f.size, w.hash_region(f.offset, f.size, nullptr), f.path);
     }
@@ -147,7 +148,7 @@ Manifest walk(gcm::Image& image, const fs::path* out_dir, const Progress& progre
 Manifest build_manifest(gcm::Image& image, const Progress& progress) { return walk(image, nullptr, progress); }
 
 Manifest extract(gcm::Image& image, const fs::path& out_dir, const std::string& expected_content_sha1,
-                 const Progress& progress) {
+                 const Progress& progress, const FileFilter& write_file) {
   const fs::path long_out = hostpath::long_path(out_dir);
   const bool existed = fs::exists(long_out);
   if (existed && (!fs::is_directory(long_out) || !fs::is_empty(long_out))) {
@@ -164,7 +165,7 @@ Manifest extract(gcm::Image& image, const fs::path& out_dir, const std::string& 
 
   try {
     fs::create_directories(long_out);
-    Manifest m = walk(image, &out_dir, progress);
+    Manifest m = walk(image, &out_dir, progress, write_file);
     if (!expected_content_sha1.empty() && m.content_sha1 != expected_content_sha1) {
       throw Error("extracted content hash " + m.content_sha1 + " does not match the expected " +
                   expected_content_sha1);
