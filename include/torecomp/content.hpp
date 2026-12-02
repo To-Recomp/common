@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -47,8 +48,17 @@ Manifest build_manifest(gcm::Image& image, const Progress& progress = {});
 // on every OS; nothing is ever written outside `out_dir`.
 // Hashes everything while copying. If `expected_content_sha1` is non-empty and the hash of what was
 // read differs, everything written is removed and Error is thrown.
+//
+// `write_file` (optional) decides, per disc path and size, whether a file is written. A file it
+// rejects is still read and hashed, so the returned Manifest (and the content hash check) covers the
+// whole disc, but nothing is written for it: it is absent from files/ and paths.tsv, and its
+// ManifestLine still carries the host_path it would have had. Use it to extract only what another
+// disc does not already provide.
+using FileFilter = std::function<bool(const std::string& disc_path, std::uint64_t size)>;
+
 Manifest extract(gcm::Image& image, const std::filesystem::path& out_dir,
-                 const std::string& expected_content_sha1 = {}, const Progress& progress = {});
+                 const std::string& expected_content_sha1 = {}, const Progress& progress = {},
+                 const FileFilter& write_file = {});
 
 // SHA-1 of the whole image file (what Redump lists).
 std::string hash_whole_image(gcm::Image& image, const Progress& progress = {});

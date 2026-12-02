@@ -392,6 +392,35 @@ static void test_plan_collisions() {
   for (const auto& h : host) CHECK(seen.insert(hostpath::fold(h)).second);
 }
 
+static void test_extract_filter(const Temp& t) {
+  const Node tree = sample_tree();
+  gcm::Image img(t.write("filter.iso", build_image(tree, 0x00)));
+  const Manifest all = build_manifest(img);
+
+  const fs::path out = t.dir / "filter-out";
+  const Manifest m = extract(
+      img, out, all.content_sha1, {},
+      [](const std::string& path, std::uint64_t) { return path != "audio/bgm01.dsp"; });
+  // The manifest and its hash still describe the whole disc (hashes cover skipped files too)...
+  CHECK(m.content_sha1 == all.content_sha1);
+  CHECK(m.text() == all.text());
+  // ...but the rejected file is neither written nor listed in paths.tsv; the others are.
+  CHECK(!fs::exists(out / "files" / "audio" / "bgm01.dsp"));
+  CHECK(slurp(out / "files" / "audio" / "voice" / "v001.dsp") == "voice one");
+  const hostpath::PathMap map = hostpath::PathMap::load(out);
+  CHECK(map.find("audio/bgm01.dsp").empty());
+  CHECK(map.find("audio/voice/v001.dsp") == "audio/voice/v001.dsp");
+  // The skipped file keeps the host path it would have had.
+  for (const auto& l : m.lines) {
+    if (l.path == "audio/bgm01.dsp") CHECK(l.host_path == "audio/bgm01.dsp");
+  }
+
+  // A hash mismatch still throws and cleans up with a filter.
+  const fs::path out2 = t.dir / "filter-out2";
+  CHECK_THROWS(extract(img, out2, std::string(40, '0'), {}, [](const std::string&, std::uint64_t) { return false; }));
+  CHECK(!fs::exists(out2));
+}
+
 static void test_extract_windows_unsafe_names(const Temp& t) {
   Node root;
   root.kids["CON"].dir = false;
@@ -1084,6 +1113,7 @@ int main() {
   test_extract(t);
   test_sanitize();
   test_plan_collisions();
+  test_extract_filter(t);
   test_extract_windows_unsafe_names(t);
   test_extract_never_escapes(t);
   test_extract_long_path(t);
