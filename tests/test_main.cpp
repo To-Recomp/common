@@ -13,11 +13,16 @@
 #include <chrono>
 #include <iterator>
 
+#include "torecomp/afs2.hpp"
 #include "torecomp/content.hpp"
 #include "torecomp/dumps.hpp"
 #include "torecomp/gcm.hpp"
 #include "torecomp/hostpath.hpp"
+#include "torecomp/iso9660.hpp"
+#include "torecomp/lzma.hpp"
 #include "torecomp/sha1.hpp"
+#include "torecomp/tldat.hpp"
+#include "torecomp/tlzc.hpp"
 
 #ifdef TORECOMP_HAVE_ZLIB
 #include <zlib.h>
@@ -1102,6 +1107,507 @@ static void test_compressed_images(const Temp& t) {
   }
 }
 
+// ---- ISO 9660 (PlayStation 2) -------------------------------------------------------------------
+
+namespace {
+
+void put_le32(Bytes& b, std::size_t at, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+struct IsoFile {
+  std::string name;  // with ";1" for files
+  std::string data;
+  bool dir = false;
+  std::vector<IsoFile> kids;
+};
+
+// Lays a tree out as sectors: 16 system sectors, the descriptor, then root, directories and files.
+// Each directory's records are `sector_pad`-aware: a record that would cross a sector end starts the next one.
+struct IsoBuilder {
+  Bytes img;
+  std::uint32_t next_lba = 18;
+
+  static void record(Bytes& dir, std::size_t& pos, const std::string& name, std::uint32_t lba, std::uint32_t size,
+                     bool is_dir) {
+    const std::size_t len = (33 + name.size() + 1) & ~std::size_t(1);
+    if (pos % 2048 + len > 2048) pos = (pos / 2048 + 1) * 2048;
+    if (dir.size() < pos + len) dir.resize((pos + len + 2047) / 2048 * 2048);
+    dir[pos] = static_cast<std::uint8_t>(len);
+    put_le32(dir, pos + 2, lba);
+    put_le32(dir, pos + 10, size);
+    dir[pos + 25] = is_dir ? 2 : 0;
+    dir[pos + 32] = static_cast<std::uint8_t>(name.size());
+    std::memcpy(&dir[pos + 33], name.data(), name.size());
+    pos += len;
+  }
+
+  void place(const Bytes& bytes, std::uint32_t lba) {
+    if (img.size() < (std::size_t(lba) * 2048 + bytes.size() + 2047) / 2048 * 2048) {
+      img.resize((std::size_t(lba) * 2048 + bytes.size() + 2047) / 2048 * 2048);
+    }
+    std::memcpy(&img[std::size_t(lba) * 2048], bytes.data(), bytes.size());
+  }
+
+  // Returns {lba, size} of the directory it wrote.
+  std::pair<std::uint32_t, std::uint32_t> write_dir(const std::vector<IsoFile>& entries, std::uint32_t self,
+                                                    std::uint32_t parent) {
+    const std::uint32_t lba = self ? self : next_lba;
+    struct Kid { const IsoFile* f; std::uint32_t lba, size; };
+    std::vector<Kid> kids;
+    // Reserve this directory first (size computed below), then children.
+    Bytes dir;
+    std::size_t pos = 0;
+    record(dir, pos, std::string(1, '\0'), lba, 0, true);
+    record(dir, pos, std::string(1, '\1'), parent ? parent : lba, 0, true);
+    // Directory blocks first need their own size, so place children after a provisional reservation.
+    std::size_t probe = pos;
+    Bytes tmp = dir;
+    for (const auto& e : entries) record(tmp, probe, e.name, 0, 0, e.dir);
+    const std::uint32_t dir_size = static_cast<std::uint32_t>(tmp.size());
+    next_lba = lba + dir_size / 2048;
+    for (const auto& e : entries) {
+      if (e.dir) {
+        const auto [l, sz] = write_dir(e.kids, next_lba, lba);
+        record(dir, pos, e.name, l, sz, true);
+      } else {
+        const std::uint32_t l = next_lba;
+        Bytes data(e.data.begin(), e.data.end());
+        place(data, l);
+        next_lba += static_cast<std::uint32_t>((data.size() + 2047) / 2048);
+        record(dir, pos, e.name, l, static_cast<std::uint32_t>(e.data.size()), false);
+      }
+    }
+    dir.resize(dir_size);
+    place(dir, lba);
+    return {lba, dir_size};
+  }
+
+  Bytes build(const std::vector<IsoFile>& root) {
+    img.assign(18 * 2048, 0);
+    const auto [lba, size] = write_dir(root, 0, 0);
+    img[16 * 2048] = 1;
+    std::memcpy(&img[16 * 2048 + 1], "CD001", 5);
+    std::memset(&img[16 * 2048 + 40], ' ', 32);
+    std::memcpy(&img[16 * 2048 + 40], "TESTVOL", 7);
+    Bytes rec;
+    std::size_t pos = 0;
+    record(rec, pos, std::string(1, '\0'), lba, size, true);
+    std::memcpy(&img[16 * 2048 + 156], rec.data(), 34);
+    img[17 * 2048] = 255;
+    std::memcpy(&img[17 * 2048 + 1], "CD001", 5);
+    return img;
+  }
+};
+
+Bytes iso_with_boot(const std::string& boot2, std::vector<IsoFile> extra = {}) {
+  std::vector<IsoFile> root;
+  root.push_back({"SYSTEM.CNF;1", "BOOT2 = cdrom0:\\" + boot2 + ";1\r\nVER = 1.01\r\nVMODE = NTSC\r\n"});
+  root.push_back({"SLPS_254.00;1", std::string(5000, 'x')});
+  for (auto& e : extra) root.push_back(std::move(e));
+  return IsoBuilder().build(root);
+}
+
+}  // namespace
+
+static void test_iso9660(const Temp& t) {
+  // A directory that needs more than one sector, so records have to skip sector padding.
+  IsoFile data{"DATA", "", true, {}};
+  for (int i = 0; i < 90; ++i) data.kids.push_back({"FILE_NUMBER_" + std::to_string(1000 + i) + ".BIN;1", "f" + std::to_string(i)});
+  const Bytes iso = iso_with_boot("SLPS_254.00", {data});
+  const fs::path p = t.write("ps2.iso", iso);
+
+  iso9660::Image img(p);
+  CHECK(!img.is_cvm());
+  CHECK(img.volume_id() == "TESTVOL");
+  CHECK(img.boot_path() == "SLPS_254.00");
+  CHECK(img.serial() == "SLPS-25400");
+  CHECK(img.files().size() == 2 + 90);
+  const iso9660::FileEntry* f = img.find("data/file_number_1089.bin");  // ASCII case-insensitive, ";1" removed
+  CHECK(f && f->path == "DATA/FILE_NUMBER_1089.BIN");
+  const Bytes f89 = f ? img.read_file(*f) : Bytes{};
+  CHECK(std::string(f89.begin(), f89.end()) == "f89");
+  const iso9660::FileEntry* exe = img.find("SLPS_254.00");
+  CHECK(exe && exe->size == 5000 && img.read_file(*exe) == Bytes(5000, 'x'));
+  CHECK(iso9660::hash_whole_image(img) == Sha1::hex_of(iso.data(), iso.size()));
+
+  // A CVM is the same volume behind a 0x1800-byte header, stored as a file of the disc.
+  Bytes cvm(0x1800, 0);
+  std::memcpy(cvm.data(), "CVMH", 4);
+  const Bytes inner = IsoBuilder().build({{"INNER.BIN;1", "inside the cvm"}});
+  cvm.insert(cvm.end(), inner.begin(), inner.end());
+  const Bytes outer = iso_with_boot("SLPS_254.00", {{"TOS.CVM;1", std::string(cvm.begin(), cvm.end())}});
+  const fs::path po = t.write("ps2-cvm.iso", outer);
+  iso9660::Image disc(po);
+  const iso9660::FileEntry* member = disc.find("TOS.CVM");
+  CHECK(member != nullptr);
+  iso9660::Image nested = disc.open_member(*member);
+  CHECK(nested.is_cvm());
+  CHECK(nested.size() == inner.size());
+  CHECK(nested.boot_path().empty() && nested.serial().empty());
+  CHECK(nested.files().size() == 1);
+  const auto inside = nested.read_file(nested.files()[0]);
+  CHECK(std::string(inside.begin(), inside.end()) == "inside the cvm");
+  // The same CVM opened as a file of its own gives the same volume.
+  iso9660::Image alone(t.write("alone.cvm", cvm));
+  CHECK(alone.is_cvm() && alone.files().size() == 1 && alone.files()[0].path == "INNER.BIN");
+
+  // BOOT2 that is not a product code gives a boot path but no serial.
+  iso9660::Image odd(t.write("odd.iso", iso_with_boot("MAIN.ELF")));
+  CHECK(odd.boot_path() == "MAIN.ELF" && odd.serial().empty());
+}
+
+static void test_iso9660_rejects_bad_images(const Temp& t) {
+  CHECK_THROWS(iso9660::Image(t.write("tiny.iso", Bytes(100, 0))));
+  CHECK_THROWS(iso9660::Image(t.write("noprimary.iso", Bytes(20 * 2048, 0))));
+  CHECK_THROWS(iso9660::Image(t.dir / "does-not-exist.iso"));
+
+  // A root directory that points past the end of the image.
+  Bytes bad = iso_with_boot("SLPS_254.00");
+  put_le32(bad, 16 * 2048 + 156 + 2, 0x00FFFFFF);
+  CHECK_THROWS(iso9660::Image(t.write("outofrange.iso", bad)));
+
+  // A file whose extent lies outside the image.
+  Bytes far = iso_with_boot("SLPS_254.00");
+  const std::size_t root = 18 * 2048;
+  std::size_t rec = root + 34 + 34;  // after "." and ".."
+  put_le32(far, rec + 10, 0x7FFFFFFF);
+  CHECK_THROWS(iso9660::Image(t.write("bigfile.iso", far)));
+
+  // A record that claims a length shorter than its own header.
+  Bytes shortrec = iso_with_boot("SLPS_254.00");
+  shortrec[root + 68] = 10;
+  CHECK_THROWS(iso9660::Image(t.write("shortrec.iso", shortrec)));
+
+  // An unsafe name must never reach extraction.
+  Bytes evil = IsoBuilder().build({{"..;1", "x"}});
+  CHECK_THROWS(iso9660::Image(t.write("dotdot.iso", evil)));
+  Bytes slash = IsoBuilder().build({{"A/B;1", "x"}});
+  CHECK_THROWS(iso9660::Image(t.write("slash.iso", slash)));
+}
+
+static void test_iso9660_identify_and_extract(const Temp& t) {
+  const Bytes iso = iso_with_boot("SLPS_254.00", {{"A B.TXT;1", "hello"}});
+  const fs::path p = t.write("ps2-id.iso", iso);
+  const std::string sha = Sha1::hex_of(iso.data(), iso.size());
+  const std::string toml_text = std::string("format = 1\n[[release]]\nid = \"slps\"\nplatform = \"ps2\"\nregion = \"Japan\"\n"
+      "title = \"Test (Japan)\"\nstatus = \"alpha\"\n[[release.disc]]\ngame_id = \"SLPS\"\ndisc = 0\nsize = ") +
+      std::to_string(iso.size()) + "\ntitle = \"Test\"\nserial = \"SLPS-25400\"\nsha1 = \"" + sha + "\"\n";
+  const Database db = Database::parse(toml_text);
+
+  iso9660::Image img(p);
+  const Identification ok = identify(db, img);
+  CHECK(ok.level == Level::RedumpVerified && ok.release && ok.release->platform == "ps2");
+
+  // Same product code, other bytes: the release is known, the image is not.
+  Bytes changed = iso;
+  changed.back() ^= 1;
+  iso9660::Image other(t.write("ps2-changed.iso", changed));
+  const Identification bad = identify(db, other);
+  CHECK(bad.level == Level::Unknown && bad.release != nullptr && bad.sha1 != sha);
+
+  // Another product code is not in the database, and is not hashed.
+  iso9660::Image stranger(t.write("ps2-stranger.iso", iso_with_boot("SLPS_999.99")));
+  const Identification none = identify(db, stranger);
+  CHECK(none.level == Level::Unknown && none.release == nullptr && none.sha1.empty());
+
+  // Extraction writes every file under files/ with the shared host-name mapping and a path map.
+  const fs::path out = t.dir / "ps2-out";
+  const std::string m1 = iso9660::extract(img, out);
+  CHECK(fs::exists(out / "files" / "SLPS_254.00") && fs::file_size(out / "files" / "SLPS_254.00") == 5000);
+  CHECK(fs::exists(out / "files" / "A B.TXT"));
+  const hostpath::PathMap map = hostpath::PathMap::load(out);
+  CHECK(!map.find_path("a b.txt").empty());
+  CHECK_THROWS(iso9660::extract(img, out));  // not empty
+  const fs::path out2 = t.dir / "ps2-out2";
+  CHECK(iso9660::extract(img, out2) == m1);  // the manifest hash is reproducible
+}
+
+// ---- AFS2 ---------------------------------------------------------------------------------------
+
+static Bytes make_afs2(unsigned alignment, const std::vector<std::pair<std::uint16_t, std::string>>& files) {
+  Bytes b(16, 0);
+  std::memcpy(b.data(), "AFS2", 4);
+  b[4] = 1; b[5] = 4; b[6] = 2;
+  put_le32(b, 8, static_cast<std::uint32_t>(files.size()));
+  put_le32(b, 12, alignment);
+  for (const auto& f : files) { b.push_back(f.first & 255); b.push_back(f.first >> 8); }
+  const std::size_t offsets_at = b.size();
+  b.resize(b.size() + (files.size() + 1) * 4);
+  std::size_t pos = b.size();
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    put_le32(b, offsets_at + 4 * i, static_cast<std::uint32_t>(pos));
+    pos = (pos + alignment - 1) / alignment * alignment;
+    b.resize(pos);
+    b.insert(b.end(), files[i].second.begin(), files[i].second.end());
+    pos = b.size();
+  }
+  put_le32(b, offsets_at + 4 * files.size(), static_cast<std::uint32_t>(pos));
+  return b;
+}
+
+static void test_afs2(const Temp& t) {
+  const Bytes raw = make_afs2(32, {{7, "alpha"}, {9, std::string(100, 'b')}, {12, ""}, {3, "tail"}});
+  const fs::path p = t.write("test.awb", raw);
+  const afs2::Archive a(p);
+  CHECK(a.alignment() == 32 && a.entries().size() == 4);
+  CHECK(a.entries()[0].id == 7 && a.entries()[0].size == 5 && a.entries()[0].offset % 32 == 0);
+  CHECK(a.entries()[1].id == 9 && a.entries()[1].size == 100);
+  CHECK(a.entries()[2].size == 0);
+  CHECK(a.entries()[3].id == 3 && a.entries()[3].size == 4);
+  a.extract(p, 3, t.dir / "afs2-out" / "tail.bin");
+  std::ifstream in(t.dir / "afs2-out" / "tail.bin", std::ios::binary);
+  std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  CHECK(got == "tail");
+  CHECK_THROWS(a.extract(p, 4, t.dir / "afs2-out" / "none.bin"));
+
+  CHECK_THROWS(afs2::Archive(t.write("short.awb", Bytes(8, 0))));
+  Bytes bad = raw;
+  bad[0] = 'X';
+  CHECK_THROWS(afs2::Archive(t.write("magic.awb", bad)));
+  Bytes trunc(raw.begin(), raw.begin() + 40);  // the last offset now points past the end of the file
+  CHECK_THROWS(afs2::Archive(t.write("trunc.awb", trunc)));
+  Bytes zero_align = raw;
+  put_le32(zero_align, 12, 0);
+  CHECK_THROWS(afs2::Archive(t.write("align.awb", zero_align)));
+  Bytes huge = raw;
+  put_le32(huge, 8, 0x7FFFFFFF);
+  CHECK_THROWS(afs2::Archive(t.write("count.awb", huge)));
+  Bytes backwards = raw;  // an offset smaller than the one before it
+  put_le32(backwards, 16 + 4 * 2 + 4, 17);
+  CHECK_THROWS(afs2::Archive(t.write("order.awb", backwards)));
+}
+
+// ---- LZMA, TLZC, TLDAT --------------------------------------------------------------------------
+
+// Raw LZMA1 streams (lc 3, lp 0, pb 2) made with Python's lzma module from the data the generators below rebuild.
+static const std::uint8_t kLzmaText[] = {
+    0x00, 0x2a, 0x18, 0x49, 0x86, 0x6a, 0x69, 0x08, 0x61, 0x8c, 0xde, 0xa4,
+    0x24, 0x68, 0x63, 0x7a, 0xf9, 0x78, 0xc9, 0x20, 0x4e, 0xc9, 0xbe, 0x59,
+    0xb3, 0x82, 0x4e, 0xc5, 0x70, 0x69, 0x6b, 0x0e, 0x2c, 0x39, 0x56, 0x6e,
+    0x08, 0x5a, 0xd6, 0x7a, 0x0e, 0xac, 0x05, 0xeb, 0xb2, 0x82, 0xf1, 0xb4,
+    0x0e, 0x61, 0x57, 0xb8, 0xb6, 0x8a, 0x28, 0x2d, 0x72, 0x11, 0xd3, 0xf0,
+    0x1f, 0x4d, 0x27, 0x7a, 0x41, 0xfc, 0x8e, 0xa9, 0x6d, 0xa9, 0x18, 0x9b,
+    0x2a, 0x3b, 0x0f, 0x30, 0xcc, 0xbc, 0xb3, 0x27, 0x49, 0xbf, 0xa2, 0xe0,
+    0x48, 0x68, 0xb0, 0x8c, 0xf0, 0x3d, 0x68, 0xcb, 0x70, 0xd4, 0x60, 0x84,
+    0x3c, 0xf2, 0xb1, 0x6b, 0xd0, 0x7d, 0x92, 0x6f, 0xb7, 0xd5, 0x76, 0x11,
+    0xed, 0xd3, 0xed, 0x3a, 0xa1, 0x80, 0x91, 0x85, 0xd9, 0xff, 0xff, 0xf5,
+    0x06, 0x20, 0x00,
+};
+static const std::uint8_t kLzmaMixed[] = {
+    0x00, 0x6e, 0x01, 0x08, 0x45, 0x4b, 0xfa, 0x85, 0xba, 0x08, 0x54, 0x34,
+    0xe6, 0xe5, 0xc6, 0xc7, 0xaa, 0xb8, 0xfe, 0x8d, 0xff, 0xe0, 0x3c, 0x85,
+    0xd6, 0x3f, 0xf3, 0x82, 0x60, 0xaa, 0x86, 0x8b, 0xc2, 0x69, 0xf5, 0xa5,
+    0x74, 0x63, 0xd4, 0x67, 0x64, 0x54, 0x28, 0x36, 0x10, 0xa2, 0x57, 0x9a,
+    0xe9, 0xa2, 0x7f, 0xcf, 0x19, 0xef, 0x63, 0x45, 0xa9, 0xee, 0x7f, 0xfa,
+    0x52, 0x9c, 0x3e, 0xe9, 0xe1, 0x4c, 0x8e, 0x59, 0x50, 0xd8, 0x6f, 0xe8,
+    0xee, 0xd2, 0x7f, 0xf8, 0xd2, 0xda, 0x02, 0xbd, 0x7f, 0x98, 0x65, 0x9f,
+    0xc6, 0x71, 0xf0, 0x1a, 0xe5, 0x53, 0xe0, 0x4b, 0x74, 0x30, 0x1a, 0xd5,
+    0xc2, 0x9f, 0x10, 0xb2, 0xa0, 0x72, 0x70, 0xd8, 0xa3, 0xfe, 0xc9, 0x2f,
+    0xdf, 0xb9, 0x21, 0x78, 0x07, 0x70, 0x84, 0x0f, 0x87, 0x1d, 0xdf, 0xb7,
+    0x53, 0x79, 0x70, 0x38, 0xd4, 0xa7, 0x04, 0x84, 0x8c, 0xe6, 0x03, 0x32,
+    0xbb, 0x6a, 0xf5, 0x06, 0xbb, 0x22, 0x80, 0x72, 0xf6, 0x0a, 0x67, 0x11,
+    0x4d, 0xc0, 0x48, 0xd7, 0x7b, 0x97, 0x3f, 0x5f, 0x02, 0xe6, 0x02, 0x57,
+    0x51, 0x92, 0x5a, 0x5b, 0x22, 0x25, 0x4e, 0x06, 0xd7, 0x5a, 0xd6, 0xba,
+    0x6a, 0x71, 0x64, 0x08, 0x7f, 0x57, 0x13, 0xd8, 0x26, 0xdc, 0xb4, 0xfd,
+    0x27, 0xa3, 0xbf, 0x10, 0x46, 0xec, 0x1a, 0x43, 0x00, 0xc8, 0x94, 0x06,
+    0x4b, 0x3d, 0xed, 0xee, 0x07, 0x5b, 0x9a, 0x8a, 0xba, 0x28, 0xd4, 0x16,
+    0x1c, 0x7e, 0x4e, 0x85, 0x5c, 0x5b, 0x71, 0xbd, 0x41, 0x84, 0xa3, 0x28,
+    0x15, 0x95, 0xf0, 0x56, 0x81, 0xc4, 0x96, 0x48, 0x40, 0xa1, 0x8b, 0x02,
+    0x99, 0x63, 0xfa, 0x24, 0x02, 0xa1, 0x80, 0x3b, 0x72, 0x62, 0xda, 0x35,
+    0xbc, 0x24, 0x1c, 0x77, 0x83, 0xc0, 0x35, 0xaa, 0x72, 0x7c, 0x76, 0xa8,
+    0x07, 0xf3, 0x4c, 0x5d, 0xd6, 0x32, 0xb0, 0x9e, 0xf8, 0xcf, 0xb3, 0x2f,
+    0x65, 0x96, 0x74, 0x17, 0x93, 0xd2, 0xa8, 0xe5, 0x00, 0x2d, 0xc2, 0x2d,
+    0x9b, 0x47, 0xdf, 0xf7, 0x34, 0xa6, 0x98, 0x75, 0xeb, 0xf8, 0xeb, 0x9c,
+    0x41, 0xa5, 0xf1, 0xa9, 0x77, 0x0c, 0x02, 0x34, 0x8c, 0xfe, 0xd7, 0xf5,
+    0x9d, 0x83, 0x0e, 0xde, 0x25, 0x17, 0x55, 0xd1, 0x96, 0xec, 0x20, 0x5c,
+    0x5a, 0x96, 0x19, 0xa1, 0x2d, 0x45, 0x37, 0x70, 0xdd, 0x10, 0x15, 0x56,
+    0xf3, 0x66, 0xe9, 0x02, 0x3d, 0x14, 0xf9, 0x5c, 0xda, 0xc1, 0x48, 0x6e,
+    0xec, 0x4f, 0x7d, 0x39, 0x8d, 0x76, 0x38, 0x7a, 0x91, 0xa2, 0xc2, 0x10,
+    0x0d, 0x55, 0x28, 0x0d, 0xe9, 0xc8, 0xc2, 0x08, 0x34, 0x22, 0x05, 0x63,
+    0xe2, 0x0e, 0x22, 0x8b, 0x8e, 0xfb, 0x66, 0xff, 0x0f, 0x7a, 0xe2, 0x72,
+    0x65, 0xb9, 0x01, 0x8a, 0x56, 0xf0, 0xc8, 0xbe, 0x60, 0x67, 0x36, 0x66,
+    0x36, 0xaf, 0xdd, 0xe8, 0x47, 0xf8, 0x89, 0xd6, 0x57, 0xb8, 0x51, 0x66,
+    0x0e, 0x41, 0x04, 0x69, 0x19, 0xc4, 0xf3, 0xe2, 0xdd, 0x53, 0xca, 0xef,
+    0x81, 0x9c, 0x58, 0xbf, 0x20, 0xa1, 0xab, 0xe3, 0x9a, 0xcd, 0x80, 0x60,
+    0x1c, 0xcd, 0x96, 0xe8, 0xb6, 0x2f, 0x2c, 0xd5, 0xbb, 0xf2, 0x30, 0x54,
+    0xac, 0xf3, 0x69, 0xb2, 0x81, 0xa9, 0xff, 0xff, 0xb4, 0xb6, 0xcc, 0xc0,
+};
+
+static Bytes lcg_bytes(std::size_t n, std::uint32_t seed) {
+  Bytes out;
+  std::uint32_t x = seed;
+  for (std::size_t i = 0; i < n; ++i) {
+    x = (x * 1103515245u + 12345u) & 0x7fffffffu;
+    out.push_back(static_cast<std::uint8_t>((x >> 16) & 0xff));
+  }
+  return out;
+}
+
+static Bytes lzma_text_expected() {
+  const std::string text = "Tales of Symphonia recompilation test. ";
+  Bytes out;
+  while (out.size() < 65536) out.insert(out.end(), text.begin(), text.end());
+  out.resize(65536);
+  return out;
+}
+
+static Bytes lzma_mixed_expected() {
+  const Bytes r = lcg_bytes(300, 12345);
+  auto slice = [&](Bytes& to, std::size_t a, std::size_t b) { to.insert(to.end(), r.begin() + a, r.begin() + b); };
+  Bytes out = r;
+  slice(out, 50, 180);
+  out.insert(out.end(), 40, 0);
+  slice(out, 10, 60);
+  slice(out, 200, 230);
+  slice(out, 50, 180);
+  const Bytes tail = lcg_bytes(100, 7);
+  out.insert(out.end(), tail.begin(), tail.end());
+  slice(out, 0, 20);
+  return out;
+}
+
+static void test_lzma() {
+  Bytes text(65536), mixed(800);
+  lzma::decode_raw(0x5d, kLzmaText, sizeof kLzmaText, text.data(), text.size());
+  CHECK(text == lzma_text_expected());
+  lzma::decode_raw(0x5d, kLzmaMixed, sizeof kLzmaMixed, mixed.data(), mixed.size());
+  CHECK(mixed == lzma_mixed_expected());
+  Bytes part(300);  // a prefix of the output decodes without reading the rest
+  lzma::decode_raw(0x5d, kLzmaMixed, sizeof kLzmaMixed, part.data(), part.size());
+  CHECK(std::equal(part.begin(), part.end(), mixed.begin()));
+
+  Bytes sink(800);
+  CHECK_THROWS(lzma::decode_raw(0x5d, kLzmaMixed, sizeof kLzmaMixed / 2, sink.data(), sink.size()));  // input ends early
+  CHECK_THROWS(lzma::decode_raw(0x5d, kLzmaMixed, 3, sink.data(), sink.size()));
+  CHECK_THROWS(lzma::decode_raw(225, kLzmaMixed, sizeof kLzmaMixed, sink.data(), sink.size()));  // properties out of range
+  Bytes bad_start(kLzmaMixed, kLzmaMixed + sizeof kLzmaMixed);
+  bad_start[0] = 1;
+  CHECK_THROWS(lzma::decode_raw(0x5d, bad_start.data(), bad_start.size(), sink.data(), sink.size()));
+  Bytes too_long(801);  // asking for more than the stream holds hits the end marker
+  CHECK_THROWS(lzma::decode_raw(0x5d, kLzmaMixed, sizeof kLzmaMixed, too_long.data(), too_long.size()));
+}
+
+// One TLZC file: block 0 is the LZMA text stream, block 1 a stored 16-byte tail (size field 0).
+static Bytes make_tlzc(bool stored_by_size = false) {
+  const Bytes tail = lcg_bytes(16, 99);
+  Bytes b(0x1d, 0);
+  std::memcpy(b.data(), "TLZC", 4);
+  b[4] = 1; b[5] = 4;
+  put_le32(b, 12, 65536 + 16);
+  b[0x18] = 0x5d; b[0x19] = 0; b[0x1a] = 0; b[0x1b] = 1; b[0x1c] = 0;
+  const std::uint16_t s0 = sizeof kLzmaText, s1 = stored_by_size ? 16 : 0;
+  b.push_back(s0 & 255); b.push_back(s0 >> 8);
+  b.push_back(s1 & 255); b.push_back(s1 >> 8);
+  b.insert(b.end(), kLzmaText, kLzmaText + sizeof kLzmaText);
+  b.insert(b.end(), tail.begin(), tail.end());
+  put_le32(b, 8, static_cast<std::uint32_t>(b.size()));
+  return b;
+}
+
+static void test_tlzc() {
+  Bytes expect = lzma_text_expected();
+  const Bytes tail = lcg_bytes(16, 99);
+  expect.insert(expect.end(), tail.begin(), tail.end());
+  for (const bool by_size : {false, true}) {
+    const Bytes f = make_tlzc(by_size);
+    CHECK(tlzc::is_tlzc(f.data(), f.size()));
+    CHECK(tlzc::decompress(f.data(), f.size()) == expect);
+  }
+  const Bytes good = make_tlzc();
+  CHECK(!tlzc::is_tlzc(good.data(), 3));
+  CHECK_THROWS(tlzc::decompress(good.data(), 0x10));  // shorter than the header
+  Bytes not_tlzc = good;
+  not_tlzc[0] = 'X';
+  CHECK_THROWS(tlzc::decompress(not_tlzc.data(), not_tlzc.size()));
+  CHECK_THROWS(tlzc::decompress(good.data(), good.size() - 1));  // the header claims one byte more than is present
+  Bytes short_total = good;
+  put_le32(short_total, 12, 65536 - 100);  // one block fewer bytes: block sizes no longer add up
+  CHECK_THROWS(tlzc::decompress(short_total.data(), short_total.size()));
+  Bytes huge = good;
+  put_le32(huge, 12, 0xFFFFFFF0u);  // a block table far larger than the file
+  CHECK_THROWS(tlzc::decompress(huge.data(), huge.size()));
+  Bytes overrun = good;
+  overrun[0x1d] = 0xFF; overrun[0x1e] = 0xFF;  // block 0 claims 65535 compressed bytes
+  CHECK_THROWS(tlzc::decompress(overrun.data(), overrun.size()));
+}
+
+// FILEHEADER.TOFHDB for the given (size, stored size, offset, hash, extension) files, with `w` byte integers.
+struct TlFile {
+  std::uint64_t size, stored, offset;
+  std::uint32_t hash;
+  std::string ext;
+};
+
+static void put_int(Bytes& b, std::size_t at, std::uint64_t v, unsigned bytes, bool big) {
+  for (unsigned i = 0; i < bytes; ++i) b[at + (big ? bytes - 1 - i : i)] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+static Bytes make_tofhdb(const std::vector<TlFile>& files, unsigned w, bool big, std::size_t extra_hashes = 0) {
+  const std::size_t header = 8 + 8 * w;
+  const std::size_t n = files.size(), nh = n - extra_hashes;
+  const std::size_t hashes_at = header, files_at = hashes_at + nh * 8;
+  Bytes b(files_at + n * 40, 0);
+  put_int(b, 0, 0x01cee62a5851d63dull, 8, big);
+  put_int(b, 8, hashes_at - 8, w, big);
+  put_int(b, 8 + w, nh, w, big);
+  put_int(b, 8 + 4 * w, files_at - (8 + 4 * w), w, big);
+  put_int(b, 8 + 5 * w, n, w, big);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t at = files_at + i * 40;
+    put_int(b, at, files[i].size, 8, big);
+    put_int(b, at + 8, files[i].stored, 8, big);
+    put_int(b, at + 16, files[i].offset, 8, big);
+    put_int(b, at + 24, files[i].hash, 4, big);
+    std::memcpy(b.data() + at + 28, files[i].ext.data(), files[i].ext.size());
+    b[at + 38] = static_cast<std::uint8_t>(files[i].ext.size());
+  }
+  return b;
+}
+
+static void test_tldat(const Temp& t) {
+  const Bytes tlzc_file = make_tlzc();
+  const Bytes raw_file = lcg_bytes(33, 5);
+  Bytes tldat = tlzc_file;
+  const std::uint64_t raw_at = tldat.size();
+  tldat.insert(tldat.end(), raw_file.begin(), raw_file.end());
+  const fs::path dat = t.write("TLFILE.TLDAT", tldat);
+  const std::vector<TlFile> files = {{65536 + 16, tlzc_file.size(), 0, 0x24b77dd3, "APP"},
+                                     {raw_file.size(), raw_file.size(), raw_at, 0x00c0ffee, ""}};
+  Bytes expect = lzma_text_expected();
+  const Bytes tail = lcg_bytes(16, 99);
+  expect.insert(expect.end(), tail.begin(), tail.end());
+
+  // Every width and byte order is recognised, and parse() reports which one it found.
+  for (const unsigned w : {4u, 8u}) {
+    for (const bool big : {true, false}) {
+      const Bytes hdb = make_tofhdb(files, w, big);
+      const auto h = tldat::Header::parse(hdb);
+      CHECK(h.word_bits() == w * 8 && h.big_endian() == big && h.entries().size() == 2);
+      CHECK(h.entries()[0].extension == "APP" && h.entries()[0].name_hash == 0x24b77dd3 && h.entries()[0].offset == 0);
+      CHECK(tldat::file_name(h.entries()[0]) == "24b77dd3.APP" && tldat::file_name(h.entries()[1]) == "00c0ffee.bin");
+      CHECK(h.read(dat, 0) == expect);
+      CHECK(h.read(dat, 0, true) == tlzc_file);
+      CHECK(h.read(dat, 1) == raw_file);
+    }
+  }
+  // A few files can share a hash: fewer hash rows than files is allowed.
+  CHECK(tldat::Header::parse(make_tofhdb(files, 4, true, 1)).entries().size() == 2);
+
+  const auto h = tldat::Header::parse(make_tofhdb(files, 4, true));
+  CHECK_THROWS(h.read(dat, 2));
+  CHECK_THROWS(h.read(t.dir / "missing.tldat", 0));
+  CHECK_THROWS(h.read(t.write("short.tldat", Bytes(tldat.begin(), tldat.begin() + 40)), 0));  // entry beyond the file
+  std::vector<TlFile> lying = files;
+  lying[0].size += 1;  // the index disagrees with the decompressed size
+  CHECK_THROWS(tldat::Header::parse(make_tofhdb(lying, 4, true)).read(dat, 0));
+  CHECK_THROWS(tldat::Header::parse(Bytes(100, 0xAB)));
+  CHECK_THROWS(tldat::Header::parse(Bytes(8, 0)));
+  Bytes lying_count = make_tofhdb(files, 4, true);
+  put_int(lying_count, 8 + 5 * 4, 0x7FFFFFF0, 4, true);  // a file count the file cannot hold
+  CHECK_THROWS(tldat::Header::parse(lying_count));
+}
+
 int main() {
   Temp t;
   test_sha1();
@@ -1119,6 +1625,13 @@ int main() {
   test_extract_long_path(t);
   test_extract_refuses_overwrite(t);
   test_compressed_images(t);
+  test_iso9660(t);
+  test_afs2(t);
+  test_lzma();
+  test_tlzc();
+  test_tldat(t);
+  test_iso9660_rejects_bad_images(t);
+  test_iso9660_identify_and_extract(t);
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

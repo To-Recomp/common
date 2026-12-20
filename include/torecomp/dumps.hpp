@@ -10,6 +10,7 @@
 
 #include "torecomp/content.hpp"
 #include "torecomp/gcm.hpp"
+#include "torecomp/iso9660.hpp"
 
 namespace torecomp {
 
@@ -71,6 +72,11 @@ struct Identification {
 };
 
 Identification identify(const Database& db, gcm::Image& image, const Progress& progress = {});
+
+// PlayStation 2 disc: a database disc matches on its Redump `serial` (the product code of the boot
+// executable, "SLPS-25400") and, when `size` is set, on the image size; the whole-image SHA-1 then
+// decides between RedumpVerified and Unknown. There is no content-hash level for these images.
+Identification identify(const Database& db, iso9660::Image& image, const Progress& progress = {});
 
 // Disc numbers (0-based) of `release` that none of `found` provides at level != Unknown.
 std::vector<unsigned> missing_discs(const Release& release, const std::vector<Identification>& found);

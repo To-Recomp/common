@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// torecomp-disc: inspect, verify and extract GameCube disc images.
+// torecomp-disc: inspect, verify and extract GameCube and PlayStation 2 disc images.
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@
 #include "torecomp/content.hpp"
 #include "torecomp/dumps.hpp"
 #include "torecomp/gcm.hpp"
+#include "torecomp/iso9660.hpp"
 
 using namespace torecomp;
 
@@ -22,7 +24,11 @@ void usage() {
       "  manifest <disc>                   content manifest and content_sha1 for dumps.toml\n"
       "  identify <dumps.toml> <disc>...   match discs against the database, report missing discs\n"
       "  extract <dumps.toml> <disc> <out> extract a disc that the database recognises\n"
-      "  extract --unverified <disc> <out> extract without a database (no hash check)\n",
+      "  extract --unverified <disc> <out> extract without a database (no hash check)\n"
+      "  list <image> [member]             files of a PlayStation 2 disc or CVM; `member` (a CVM on the disc) lists that\n"
+      "  extract --unverified <image> <out> [member]   a PlayStation 2 disc (or one CVM of it) needs no database\n"
+      "\n"
+      "PlayStation 2 images (ISO 9660 / CVM) are recognised automatically by info, hash, identify and extract.\n",
       stderr);
 }
 
@@ -37,7 +43,88 @@ Progress make_progress(const char* label) {
   };
 }
 
+// A PlayStation 2 disc or CVM (ISO 9660 volume descriptor at sector 16, or a CVMH header), as opposed
+// to a GameCube image of any container format.
+bool is_ps2_image(const char* path) {
+  std::ifstream in(path, std::ios::binary);
+  char magic[4] = {};
+  in.read(magic, 4);
+  if (in.gcount() == 4 && std::string(magic, 4) == "CVMH") return true;
+  char vd[6] = {};
+  in.clear();
+  in.seekg(16 * 2048);
+  in.read(vd, 6);
+  return in.gcount() == 6 && vd[0] == 1 && std::string(vd + 1, 5) == "CD001";
+}
+
+int cmd_info_ps2(const char* path) {
+  iso9660::Image img(path);
+  std::printf("file:       %s\n", path);
+  std::printf("format:     %s\n", img.is_cvm() ? "CVM" : "ISO 9660");
+  std::printf("size:       %llu\n", static_cast<unsigned long long>(img.size()));
+  std::printf("volume:     %s\n", img.volume_id().c_str());
+  std::printf("boot:       %s\n", img.boot_path().empty() ? "(none)" : img.boot_path().c_str());
+  std::printf("serial:     %s\n", img.serial().empty() ? "(none)" : img.serial().c_str());
+  std::printf("files:      %zu\n", img.files().size());
+  return 0;
+}
+
+int cmd_list_ps2(const char* path, const char* member) {
+  iso9660::Image disc(path);
+  const auto print = [](const iso9660::Image& img) {
+    for (const auto& f : img.files()) {
+      std::printf("%12llu  %s\n", static_cast<unsigned long long>(f.size), f.path.c_str());
+    }
+  };
+  if (!member) {
+    print(disc);
+    return 0;
+  }
+  const iso9660::FileEntry* f = disc.find(member);
+  if (!f) throw Error(std::string("no such file on the disc: ") + member);
+  print(disc.open_member(*f));
+  return 0;
+}
+
+int cmd_extract_ps2(const char* disc, const char* out, const char* member) {
+  iso9660::Image img(disc);
+  std::string manifest;
+  if (member) {
+    const iso9660::FileEntry* f = img.find(member);
+    if (!f) throw Error(std::string("no such file on the disc: ") + member);
+    iso9660::Image nested = img.open_member(*f);
+    manifest = iso9660::extract(nested, out, make_progress("extracting"));
+  } else {
+    manifest = iso9660::extract(img, out, make_progress("extracting"));
+  }
+  std::printf("extracted, manifest sha1 %s\n", manifest.c_str());
+  return 0;
+}
+
+int cmd_identify_ps2(const Database& db, const char* db_path, const std::vector<std::string>& discs) {
+  std::vector<Identification> found;
+  int rc = 0;
+  for (const auto& p : discs) {
+    iso9660::Image img(p);
+    Identification id = identify(db, img, make_progress("hashing"));
+    std::printf("%s\n  serial %s\n", p.c_str(), img.serial().empty() ? "(none)" : img.serial().c_str());
+    if (id.level != Level::Unknown) {
+      std::printf("  %s: %s\n", to_string(id.level), id.release->title.c_str());
+    } else if (id.release) {
+      std::printf("  Unknown: the serial matches '%s' but the image differs from the known dump\n  whole-image SHA-1 %s\n",
+                  id.release->title.c_str(), id.sha1.c_str());
+      rc = 1;
+    } else {
+      std::printf("  Unknown: not in %s\n", db_path);
+      rc = 1;
+    }
+    found.push_back(std::move(id));
+  }
+  return rc;
+}
+
 int cmd_info(const char* path) {
+  if (is_ps2_image(path)) return cmd_info_ps2(path);
   gcm::Image img(path);
   std::printf("file:       %s\n", path);
   std::printf("format:     %s\n", img.format());
@@ -55,6 +142,7 @@ int cmd_info(const char* path) {
 
 int cmd_identify(const char* db_path, const std::vector<std::string>& discs) {
   const Database db = Database::load(db_path);
+  if (!discs.empty() && is_ps2_image(discs.front().c_str())) return cmd_identify_ps2(db, db_path, discs);
   std::vector<Identification> found;
   int rc = 0;
   for (const auto& p : discs) {
@@ -96,6 +184,17 @@ int cmd_identify(const char* db_path, const std::vector<std::string>& discs) {
 }
 
 int cmd_extract(const char* db_path, const char* disc, const char* out) {
+  if (is_ps2_image(disc)) {
+    if (db_path) {
+      const Database db = Database::load(db_path);
+      iso9660::Image img(disc);
+      if (identify(db, img, make_progress("verifying")).level == Level::Unknown) {
+        std::fprintf(stderr, "refusing to extract: %s is not a known dump (see `identify`)\n", disc);
+        return 1;
+      }
+    }
+    return cmd_extract_ps2(disc, out, nullptr);
+  }
   gcm::Image img(disc);
   std::string expected;
   if (db_path) {
@@ -123,6 +222,11 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "info" && argc == 3) return cmd_info(argv[2]);
     if (cmd == "hash" && argc == 3) {
+      if (is_ps2_image(argv[2])) {
+        iso9660::Image img(argv[2]);
+        std::printf("%s\n", iso9660::hash_whole_image(img, make_progress("hashing")).c_str());
+        return 0;
+      }
       gcm::Image img(argv[2]);
       std::printf("%s\n", hash_whole_image(img, make_progress("hashing")).c_str());
       return 0;
@@ -135,6 +239,10 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (cmd == "identify" && argc >= 4) return cmd_identify(argv[2], std::vector<std::string>(argv + 3, argv + argc));
+    if (cmd == "list" && (argc == 3 || argc == 4)) return cmd_list_ps2(argv[2], argc == 4 ? argv[3] : nullptr);
+    if (cmd == "extract" && (argc == 5 || argc == 6) && std::string(argv[2]) == "--unverified" && is_ps2_image(argv[3])) {
+      return cmd_extract_ps2(argv[3], argv[4], argc == 6 ? argv[5] : nullptr);
+    }
     if (cmd == "extract" && argc == 5) {
       if (std::string(argv[2]) == "--unverified") return cmd_extract(nullptr, argv[3], argv[4]);
       return cmd_extract(argv[2], argv[3], argv[4]);

@@ -11,6 +11,11 @@ endif()
 add_library(torecomp_common STATIC
   src/sha1.cpp
   src/gcm.cpp
+  src/iso9660.cpp
+  src/afs2.cpp
+  src/lzma.cpp
+  src/tlzc.cpp
+  src/tldat.cpp
   src/disc_source.cpp
   src/disc_wia.cpp
   src/codecs.cpp
@@ -63,6 +68,8 @@ endif()
 
 add_executable(torecomp-disc tools/disc_tool.cpp)
 target_link_libraries(torecomp-disc PRIVATE torecomp_common)
+add_executable(torecomp-pack tools/pack_tool.cpp)
+target_link_libraries(torecomp-pack PRIVATE torecomp_common)
 
 include(CTest)
 if(BUILD_TESTING)
