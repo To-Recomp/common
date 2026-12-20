@@ -6,7 +6,7 @@ Not affiliated with or endorsed by Bandai Namco Entertainment, Sony Interactive 
 
 ## Status (M1)
 
-GameCube only. Disc images can be plain `.iso`, **CISO**, **GCZ**, **WIA** or **RVZ**; the format is detected from the file's magic number and every command works the same on all of them (same content hash, same `identify` result). Wii discs and NKit images are not supported.
+GameCube and PlayStation 2. PlayStation 2 images are plain ISO 9660 discs and CVM archives (`iso9660.hpp`, recognised by `torecomp-disc info|hash|list|identify|extract`); Wii and PS3 discs are not supported. `torecomp-pack list|extract` reads CRI AFS2 archives (`.awb`, the sound banks of the HD versions); `list-tldat|extract-tldat|check-tldat` read the `FILEHEADER.TOFHDB`/`TLFILE.TLDAT` packs of the HD versions (hashes for names, `TLZC` blocks decoded by a built-in LZMA decoder, no external library); `unpack-tlzc` decodes one `TLZC` file. GameCube disc images can be plain `.iso`, **CISO**, **GCZ**, **WIA** or **RVZ**; the format is detected from the file's magic number and every command works the same on all of them (same content hash, same `identify` result). Wii discs and NKit images are not supported.
 
 | Format | Needs | Notes |
 | --- | --- | --- |

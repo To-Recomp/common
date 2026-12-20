@@ -161,6 +161,30 @@ Identification identify(const Database& db, gcm::Image& image, const Progress& p
   return id;  // header known, files differ: Level::Unknown with the release set
 }
 
+Identification identify(const Database& db, iso9660::Image& image, const Progress& progress) {
+  Identification id;
+  if (image.serial().empty()) return id;
+  std::vector<std::pair<const Release*, const DiscRecord*>> candidates;
+  for (const auto& r : db.releases()) {
+    for (const auto& d : r.discs) {
+      if (d.serial == image.serial() && (d.size == 0 || d.size == image.size())) candidates.push_back({&r, &d});
+    }
+  }
+  if (candidates.empty()) return id;
+  id.release = candidates.front().first;
+  id.disc = candidates.front().second;
+  id.sha1 = iso9660::hash_whole_image(image, progress);
+  for (const auto& [r, d] : candidates) {
+    if (!d->sha1.empty() && d->sha1 == id.sha1) {
+      id.level = Level::RedumpVerified;
+      id.release = r;
+      id.disc = d;
+      break;
+    }
+  }
+  return id;
+}
+
 std::vector<unsigned> missing_discs(const Release& release, const std::vector<Identification>& found) {
   std::vector<unsigned> missing;
   for (const auto& d : release.discs) {
